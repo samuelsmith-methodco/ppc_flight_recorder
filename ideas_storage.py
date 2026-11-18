@@ -297,6 +297,7 @@ def run_sync(
     grand_totals: dict[str, int] = {}
     archives_processed = 0
     archives_skipped = 0
+    archive_errors: list[str] = []
 
     with get_connection() as conn:
         cursor = conn.cursor()
@@ -321,20 +322,19 @@ def run_sync(
                         remote_dir=remote_dir,
                         protocol=protocol,
                     )
+                    totals = load_tar_bytes(cursor, archive_name, data)
                 except IdeasSftpError as exc:
-                    logger.error(
-                        "IDeaS SFTP error downloading %s, aborting sync: %s",
-                        archive_name,
-                        exc,
-                    )
-                    return _sync_error_result(
-                        str(exc),
-                        delivery_dates=normalized_dates or [],
-                        archives_processed=archives_processed,
-                        archives_skipped=archives_skipped,
-                        row_totals=grand_totals,
-                    )
-                totals = load_tar_bytes(cursor, archive_name, data)
+                    # Do not abort the whole day — alphabetical order would leave later
+                    # property_codes (e.g. 0007+) permanently behind after one proxy blip.
+                    msg = f"{archive_name}: {exc}"
+                    logger.error("IDeaS SFTP error downloading %s, continuing: %s", archive_name, exc)
+                    archive_errors.append(msg)
+                    continue
+                except Exception as exc:
+                    msg = f"{archive_name}: {exc}"
+                    logger.error("IDeaS load error for %s, continuing: %s", archive_name, exc, exc_info=True)
+                    archive_errors.append(msg)
+                    continue
                 if totals:
                     archives_processed += 1
                     for table, count in totals.items():
@@ -342,10 +342,19 @@ def run_sync(
         finally:
             cursor.close()
 
-    return {
-        "status": "ok",
+    status = "error" if archive_errors and archives_processed == 0 else "ok"
+    result = {
+        "status": status,
         "archives_processed": archives_processed,
         "archives_skipped": archives_skipped,
         "delivery_dates": normalized_dates or [],
         "row_totals": grand_totals,
+        "archive_errors": archive_errors,
     }
+    if archive_errors:
+        result["error"] = (
+            f"{len(archive_errors)} archive(s) failed; "
+            f"processed={archives_processed} skipped={archives_skipped}"
+        )
+        logger.warning("%s", result["error"])
+    return result
