@@ -130,8 +130,19 @@ IDEAS_SFTP_USERNAME = os.getenv("IDEAS_SFTP_USERNAME", "")
 IDEAS_SFTP_PASSWORD = os.getenv("IDEAS_SFTP_PASSWORD", "")
 IDEAS_SFTP_REMOTE_DIR = os.getenv("IDEAS_SFTP_REMOTE_DIR", "/")
 IDEAS_SFTP_PROTOCOL = os.getenv("IDEAS_SFTP_PROTOCOL", "auto").lower()
+# Outer retries for list/download/connect_client_with_retries (exponential backoff).
 IDEAS_SFTP_MAX_RETRIES = int(os.getenv("IDEAS_SFTP_MAX_RETRIES", "3"))
 IDEAS_SFTP_RETRY_BACKOFF_SEC = float(os.getenv("IDEAS_SFTP_RETRY_BACKOFF_SEC", "2.0"))
+IDEAS_SFTP_RETRY_BACKOFF_MAX_SEC = float(os.getenv("IDEAS_SFTP_RETRY_BACKOFF_MAX_SEC", "30.0"))
+# Connect attempts when SOCKS proxy is enabled (covers flaky 0x02 ruleset denials).
+IDEAS_SFTP_PROXY_CONNECT_ATTEMPTS = int(os.getenv("IDEAS_SFTP_PROXY_CONNECT_ATTEMPTS", "6"))
+# After proxy connect attempts are exhausted, optionally try a direct TCP connect.
+# Keep off on Railway unless SFTPCloud also whitelists that host's public IP.
+IDEAS_SFTP_ALLOW_DIRECT_FALLBACK = os.getenv("IDEAS_SFTP_ALLOW_DIRECT_FALLBACK", "").strip().lower() in (
+    "1",
+    "true",
+    "yes",
+)
 # Optional SOCKS5 proxy for SFTP only (whitelist the proxy egress IP in SFTPCloud).
 # Set IDEAS_SFTP_PROXY=socks5://user:pass@host:port OR use IDEAS_SFTP_PROXY_HOST/PORT/USERNAME/PASSWORD.
 IDEAS_SFTP_PROXY = os.getenv("IDEAS_SFTP_PROXY", "").strip()

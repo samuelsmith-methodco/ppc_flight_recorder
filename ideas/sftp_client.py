@@ -1,5 +1,9 @@
 """
 IDeaS SFTP/FTPS client — list and download .tar.gz archives from SFTPCloud.
+
+SOCKS5 proxies used for SFTPCloud egress occasionally return
+``0x02: Connection not allowed by ruleset``. That is treated as a transient
+proxy failure: exponential backoff retries, then optional direct fallback.
 """
 
 from __future__ import annotations
@@ -7,6 +11,7 @@ from __future__ import annotations
 import ftplib
 import io
 import logging
+import random
 import re
 import socket
 import time
@@ -27,18 +32,21 @@ except ImportError:
 
 from config import (
     IDEAS_FTPS_PORT,
+    IDEAS_SFTP_ALLOW_DIRECT_FALLBACK,
     IDEAS_SFTP_HOST,
     IDEAS_SFTP_MAX_RETRIES,
     IDEAS_SFTP_PASSWORD,
     IDEAS_SFTP_PORT,
     IDEAS_SFTP_PROTOCOL,
     IDEAS_SFTP_PROXY,
+    IDEAS_SFTP_PROXY_CONNECT_ATTEMPTS,
     IDEAS_SFTP_PROXY_HOST,
     IDEAS_SFTP_PROXY_PASSWORD,
     IDEAS_SFTP_PROXY_PORT,
     IDEAS_SFTP_PROXY_TYPE,
     IDEAS_SFTP_PROXY_USERNAME,
     IDEAS_SFTP_REMOTE_DIR,
+    IDEAS_SFTP_RETRY_BACKOFF_MAX_SEC,
     IDEAS_SFTP_RETRY_BACKOFF_SEC,
     IDEAS_SFTP_USERNAME,
 )
@@ -52,9 +60,42 @@ FILE_DATE_RE = re.compile(r"^\d{4}_(\d{8})_\d{4}\.tar\.gz$")
 
 T = TypeVar("T")
 
+_RETRYABLE_PROXY_NEEDLES = (
+    "connection not allowed by ruleset",
+    "0x02",
+    "failed to establish a new connection",
+    "socks5",
+    "socks4",
+    "generalproxyerror",
+    "proxy error",
+    "timed out",
+    "timeout",
+    "connection refused",
+    "connection reset",
+    "network is unreachable",
+    "host unreachable",
+    "0x04",
+    "temporarily unavailable",
+)
+
 
 class IdeasSftpError(Exception):
     """SFTP/FTPS failed after retries; caller should abort sync gracefully."""
+
+
+def is_retryable_proxy_connection_error(exc: BaseException) -> bool:
+    """True for SOCKS/proxy connection failures that often clear on retry (e.g. 0x02)."""
+    if paramiko is not None and isinstance(exc, paramiko.AuthenticationException):
+        return False
+    msg = str(exc).lower()
+    return any(needle in msg for needle in _RETRYABLE_PROXY_NEEDLES)
+
+
+def _retry_delay_seconds(attempt: int) -> float:
+    """Exponential backoff with light jitter, capped by IDEAS_SFTP_RETRY_BACKOFF_MAX_SEC."""
+    base = IDEAS_SFTP_RETRY_BACKOFF_SEC * (2 ** max(0, attempt - 1))
+    delay = min(base, IDEAS_SFTP_RETRY_BACKOFF_MAX_SEC)
+    return delay + (delay * 0.2 * random.random())
 
 
 @dataclass(frozen=True)
@@ -126,8 +167,14 @@ def _proxy_requests_url(proxy: _SftpProxyConfig) -> str:
     return f"{scheme}://{proxy.host}:{proxy.port}"
 
 
-def _connect_socket(host: str, port: int, *, timeout: float) -> socket.socket:
-    proxy = _resolve_sftp_proxy_config()
+def _connect_socket(
+    host: str,
+    port: int,
+    *,
+    timeout: float,
+    force_direct: bool = False,
+) -> socket.socket:
+    proxy = None if force_direct else _resolve_sftp_proxy_config()
     if proxy is None:
         return socket.create_connection((host, port), timeout=timeout)
 
@@ -139,6 +186,7 @@ def _connect_socket(host: str, port: int, *, timeout: float) -> socket.socket:
         proxy.proxy_type,
         proxy.host,
         proxy.port,
+        rdns=True,
         username=proxy.username,
         password=proxy.password,
     )
@@ -253,8 +301,26 @@ def _stat_is_dir(attr: paramiko.SFTPAttributes) -> bool:
     return stat.S_ISDIR(attr.st_mode)
 
 
+def _is_exhausted_connect_error(exc: BaseException) -> bool:
+    """True when connect_sftp/connect_ftps already finished their proxy retry loop."""
+    if not isinstance(exc, ConnectionError):
+        return False
+    msg = str(exc)
+    return (
+        msg.startswith("SFTP connection error:")
+        or msg.startswith("FTPS connection error:")
+        or "authentication failed" in msg.lower()
+        or "proxy failed, direct fallback failed" in msg.lower()
+    )
+
+
 def _call_with_retries(label: str, fn: Callable[[], T]) -> T:
-    """Retry SFTP operations up to IDEAS_SFTP_MAX_RETRIES times, then raise IdeasSftpError."""
+    """
+    Retry list/download with exponential backoff for mid-operation failures.
+
+    Proxy CONNECT flaps (SOCKS 0x02) are retried inside ``connect_sftp`` /
+    ``connect_ftps`` only — do not multiply those attempts here.
+    """
     last_exc: Exception | None = None
     max_attempts = max(1, IDEAS_SFTP_MAX_RETRIES)
 
@@ -265,15 +331,23 @@ def _call_with_retries(label: str, fn: Callable[[], T]) -> T:
             raise
         except _FTPLIB_RETRY_EXCEPTIONS as exc:
             last_exc = exc
+            # connect_* already exhausted proxy retries / auth — surface once.
+            if _is_exhausted_connect_error(exc):
+                raise IdeasSftpError(f"{label} failed: {exc}") from exc
+            retryable = is_retryable_proxy_connection_error(exc)
             logger.warning(
-                "IDeaS SFTP %s failed (attempt %d/%d): %s",
+                "IDeaS SFTP %s failed (attempt %d/%d)%s: %s",
                 label,
                 attempt,
                 max_attempts,
+                " [retryable proxy/network]" if retryable else "",
                 exc,
             )
-            if attempt < max_attempts:
-                time.sleep(IDEAS_SFTP_RETRY_BACKOFF_SEC * attempt)
+            if attempt >= max_attempts or not retryable:
+                break
+            delay = _retry_delay_seconds(attempt)
+            logger.info("IDeaS SFTP %s retrying in %.1fs", label, delay)
+            time.sleep(delay)
 
     raise IdeasSftpError(f"{label} failed after {max_attempts} attempts: {last_exc}") from last_exc
 
@@ -325,17 +399,20 @@ class FtpsRemoteClient:
             self._ftp.close()
 
 
-def connect_sftp() -> SftpRemoteClient:
+def _ssh_connect(*, force_direct: bool = False, timeout: float = 30.0) -> SftpRemoteClient:
     if paramiko is None:
         raise ConnectionError("paramiko is required. Install with: pip install paramiko")
-    if not IDEAS_SFTP_USERNAME or not IDEAS_SFTP_PASSWORD:
-        raise ConnectionError("IDEAS_SFTP_USERNAME and IDEAS_SFTP_PASSWORD must be set in .env")
 
     ssh = paramiko.SSHClient()
     ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
     sock: socket.socket | None = None
     try:
-        sock = _connect_socket(IDEAS_SFTP_HOST, IDEAS_SFTP_PORT, timeout=30)
+        sock = _connect_socket(
+            IDEAS_SFTP_HOST,
+            IDEAS_SFTP_PORT,
+            timeout=timeout,
+            force_direct=force_direct,
+        )
         ssh.connect(
             hostname=IDEAS_SFTP_HOST,
             port=IDEAS_SFTP_PORT,
@@ -343,40 +420,166 @@ def connect_sftp() -> SftpRemoteClient:
             password=IDEAS_SFTP_PASSWORD,
             look_for_keys=False,
             allow_agent=False,
-            timeout=30,
+            timeout=timeout,
             sock=sock,
         )
-    except paramiko.AuthenticationException as exc:
-        raise ConnectionError(
-            "SFTP authentication failed. Confirm IDEAS_SFTP_* credentials in .env. "
-            f"If correct, whitelist public IP ({public_ip()}) in SFTPCloud."
-        ) from exc
-    except (paramiko.SSHException, OSError, TimeoutError, ValueError) as exc:
+        return SftpRemoteClient(ssh.open_sftp(), ssh)
+    except paramiko.AuthenticationException:
         if sock is not None:
-            sock.close()
-        raise ConnectionError(f"SFTP connection error: {exc}") from exc
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            ssh.close()
+        except Exception:
+            pass
+        raise
+    except Exception:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        try:
+            ssh.close()
+        except Exception:
+            pass
+        raise
 
-    return SftpRemoteClient(ssh.open_sftp(), ssh)
+
+def connect_sftp() -> SftpRemoteClient:
+    if paramiko is None:
+        raise ConnectionError("paramiko is required. Install with: pip install paramiko")
+    if not IDEAS_SFTP_USERNAME or not IDEAS_SFTP_PASSWORD:
+        raise ConnectionError("IDEAS_SFTP_USERNAME and IDEAS_SFTP_PASSWORD must be set in .env")
+
+    use_proxy = sftp_proxy_enabled()
+    max_attempts = max(1, IDEAS_SFTP_PROXY_CONNECT_ATTEMPTS) if use_proxy else 1
+    last_exc: BaseException | None = None
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            return _ssh_connect(force_direct=False)
+        except paramiko.AuthenticationException as exc:
+            raise ConnectionError(
+                "SFTP authentication failed. Confirm IDEAS_SFTP_* credentials in .env. "
+                f"If correct, whitelist public IP ({public_ip()}) in SFTPCloud."
+            ) from exc
+        except Exception as exc:
+            last_exc = exc
+            if (
+                use_proxy
+                and attempt < max_attempts
+                and is_retryable_proxy_connection_error(exc)
+            ):
+                delay = _retry_delay_seconds(attempt)
+                logger.warning(
+                    "IDeaS SFTP proxy/connection error on attempt %s/%s; retrying in %.1fs: %s",
+                    attempt,
+                    max_attempts,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+                continue
+            break
+
+    if use_proxy and IDEAS_SFTP_ALLOW_DIRECT_FALLBACK and last_exc is not None:
+        if is_retryable_proxy_connection_error(last_exc):
+            logger.warning(
+                "IDeaS SFTP proxy exhausted after %s attempts; trying direct connect "
+                "(IDEAS_SFTP_ALLOW_DIRECT_FALLBACK=1). Last proxy error: %s",
+                max_attempts,
+                last_exc,
+            )
+            try:
+                return _ssh_connect(force_direct=True)
+            except paramiko.AuthenticationException as exc:
+                raise ConnectionError(
+                    "SFTP authentication failed on direct fallback. Confirm the host "
+                    f"public IP ({public_ip()}) is whitelisted in SFTPCloud, or keep "
+                    "using the proxy path."
+                ) from exc
+            except Exception as exc:
+                raise ConnectionError(
+                    f"SFTP connection error (proxy failed, direct fallback failed): {exc}"
+                ) from exc
+
+    raise ConnectionError(f"SFTP connection error: {last_exc}") from last_exc
 
 
 def connect_ftps() -> FtpsRemoteClient:
     if not IDEAS_SFTP_USERNAME or not IDEAS_SFTP_PASSWORD:
         raise ConnectionError("IDEAS_SFTP_USERNAME and IDEAS_SFTP_PASSWORD must be set in .env")
 
-    ftp = ftplib.FTP_TLS(timeout=30)
-    try:
-        if sftp_proxy_enabled():
-            ftp = _connect_ftps_via_proxy(IDEAS_SFTP_HOST, IDEAS_FTPS_PORT, timeout=30)
-        else:
-            ftp.connect(IDEAS_SFTP_HOST, IDEAS_FTPS_PORT)
-        ftp.login(IDEAS_SFTP_USERNAME, IDEAS_SFTP_PASSWORD)
-        ftp.prot_p()
-    except ftplib.error_perm as exc:
-        raise ConnectionError(f"FTPS authentication failed: {exc}") from exc
-    except (ValueError, *_FTPLIB_RETRY_EXCEPTIONS) as exc:
-        raise ConnectionError(f"FTPS connection error: {exc}") from exc
+    use_proxy = sftp_proxy_enabled()
+    max_attempts = max(1, IDEAS_SFTP_PROXY_CONNECT_ATTEMPTS) if use_proxy else 1
+    last_exc: BaseException | None = None
 
-    return FtpsRemoteClient(ftp)
+    for attempt in range(1, max_attempts + 1):
+        ftp: ftplib.FTP_TLS | None = None
+        try:
+            if use_proxy:
+                ftp = _connect_ftps_via_proxy(IDEAS_SFTP_HOST, IDEAS_FTPS_PORT, timeout=30)
+            else:
+                ftp = ftplib.FTP_TLS(timeout=30)
+                ftp.connect(IDEAS_SFTP_HOST, IDEAS_FTPS_PORT)
+            ftp.login(IDEAS_SFTP_USERNAME, IDEAS_SFTP_PASSWORD)
+            ftp.prot_p()
+            return FtpsRemoteClient(ftp)
+        except ftplib.error_perm as exc:
+            if ftp is not None:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+            raise ConnectionError(f"FTPS authentication failed: {exc}") from exc
+        except (ValueError, *_FTPLIB_RETRY_EXCEPTIONS) as exc:
+            last_exc = exc
+            if ftp is not None:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+            if (
+                use_proxy
+                and attempt < max_attempts
+                and is_retryable_proxy_connection_error(exc)
+            ):
+                delay = _retry_delay_seconds(attempt)
+                logger.warning(
+                    "IDeaS FTPS proxy/connection error on attempt %s/%s; retrying in %.1fs: %s",
+                    attempt,
+                    max_attempts,
+                    delay,
+                    exc,
+                )
+                time.sleep(delay)
+                continue
+            break
+
+    if use_proxy and IDEAS_SFTP_ALLOW_DIRECT_FALLBACK and last_exc is not None:
+        if is_retryable_proxy_connection_error(last_exc):
+            logger.warning(
+                "IDeaS FTPS proxy exhausted; trying direct connect "
+                "(IDEAS_SFTP_ALLOW_DIRECT_FALLBACK=1). Last proxy error: %s",
+                last_exc,
+            )
+            try:
+                ftp = ftplib.FTP_TLS(timeout=30)
+                ftp.connect(IDEAS_SFTP_HOST, IDEAS_FTPS_PORT)
+                ftp.login(IDEAS_SFTP_USERNAME, IDEAS_SFTP_PASSWORD)
+                ftp.prot_p()
+                return FtpsRemoteClient(ftp)
+            except ftplib.error_perm as exc:
+                raise ConnectionError(f"FTPS authentication failed on direct fallback: {exc}") from exc
+            except (ValueError, *_FTPLIB_RETRY_EXCEPTIONS) as exc:
+                raise ConnectionError(
+                    f"FTPS connection error (proxy failed, direct fallback failed): {exc}"
+                ) from exc
+
+    raise ConnectionError(f"FTPS connection error: {last_exc}") from last_exc
 
 
 def connect_client(protocol: str | None = None) -> RemoteClient:
